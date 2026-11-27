@@ -29,7 +29,7 @@ import {
 } from "../ledger/index.js";
 import { nowTimestamp } from "../ledger/serialize.js";
 import { renderIndexFile } from "../memory/index-render.js";
-import { atomicWrite, indexPath, listTopics, readJourney } from "../memory/paths.js";
+import { atomicWrite, capJourney, indexPath, listTopics, readJourney } from "../memory/paths.js";
 import { runPromptPath } from "../spawn/runs.js";
 import type { Runtime } from "../runtime.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
@@ -172,6 +172,9 @@ async function dispatchConsolidator(
 
 		// Re-render INDEX.md so live ls/grep truth leads the pushed map (design risk 3).
 		atomicWrite(indexPath(runtime.memoryRoot), renderIndexFile(listTopics(runtime.memoryRoot)));
+		// Enforce the journey budget here, AFTER the worker's write landed: the consolidator rewrites
+		// JOURNEY.md wholesale from the prompt, so capping must never touch what it reads.
+		capJourney(runtime.memoryRoot, runtime.config.journeyTargetTokens);
 
 		runtime.status.workerDone(runId, toDrop.length);
 		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);

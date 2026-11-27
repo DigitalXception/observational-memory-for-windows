@@ -12,6 +12,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { estimateStringTokens } from "../tokens.js";
 
 export const INDEX_FILENAME = "INDEX.md";
 /**
@@ -54,6 +55,73 @@ export function readJourney(root: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * The deterministic condensation marker appended to the journey preamble. It records how many
+ * OLDEST segments a previous cap removed, so the count survives across runs instead of restarting
+ * at 1 (and so a second cap replaces it rather than stacking a second line).
+ */
+const JOURNEY_MARKER_RE = /^_Earlier journey condensed: (\d+) segment\(s\) before .*$/m;
+
+/**
+ * Enforce `journeyTargetTokens` on `.memory/JOURNEY.md` by DROPPING OLDEST SEGMENTS — never by
+ * truncating what the consolidator reads.
+ *
+ * This distinction is the whole point. `agent/consolidator/prompt.ts` instructs the model to
+ * "rewrite the whole file with the write tool", so the model regenerates JOURNEY.md from exactly
+ * what the prompt showed it. Handing it a truncated tail (a `slice(-N)` read) would make it write
+ * back only that tail and PERMANENTLY DELETE the older journey. Capping AFTER the model's write,
+ * on disk, keeps every segment it was shown and removes only whole oldest segments.
+ *
+ * Structure: `# Project journey` + origin paragraph (the preamble) is never dropped; the
+ * `## <date>` segments after it are oldest-first. The newest segment is never dropped either
+ * (the `> 1` floor), so an over-budget single segment is left alone rather than emptied.
+ * Returns true only when the file was actually rewritten, so a no-op run cannot stamp a marker
+ * claiming a condensation that did not happen.
+ */
+export function capJourney(root: string, targetTokens: number): boolean {
+	if (!Number.isInteger(targetTokens) || targetTokens <= 0) return false;
+	const body = readJourney(root);
+	if (!body) return false;
+	if (estimateStringTokens(body) <= targetTokens) return false;
+
+	// MULTILINE-anchored: only a real `## ` heading at the start of a line splits a segment. A
+	// mid-line `## ` (prose, a URL fragment) must not become a segment boundary.
+	const parts = body.split(/^(?=## )/m);
+	const head = parts[0];
+	const segments = parts.slice(1);
+	// No headings at all: a prose blob. Slicing it anywhere mangles a sentence mid-word, so leave it.
+	if (segments.length === 0) return false;
+
+	// Parse any marker off the preamble (strip it: markers never stack).
+	const headTrimmed = head.trimEnd();
+	const existing = JOURNEY_MARKER_RE.exec(headTrimmed);
+	const carried = existing ? Number(existing[1]) : 0;
+	const preamble = (existing ? headTrimmed.replace(JOURNEY_MARKER_RE, "") : headTrimmed).trimEnd();
+
+	const render = (kept: string[], omitted: number): string => {
+		// `<firstKeptHeading>` is the `## <date>` line of the first segment that SURVIVES — the point
+		// the omitted older history ran up to.
+		const firstKeptHeading = (kept[0] ?? "").split("\n", 1)[0].trim();
+		const marker =
+			`_Earlier journey condensed: ${omitted + carried} segment(s) before ${firstKeptHeading} ` +
+			`omitted to hold the ~${targetTokens}-token budget. Topic files hold the details._`;
+		return `${[preamble, marker, ...kept.map((segment) => segment.trimEnd())].join("\n\n")}\n`;
+	};
+
+	let kept = segments.slice();
+	let dropped = 0;
+	let candidate = render(kept, dropped);
+	while (estimateStringTokens(candidate) > targetTokens && kept.length > 1) {
+		kept.shift();
+		dropped += 1;
+		candidate = render(kept, dropped);
+	}
+	if (dropped === 0) return false;
+	if (kept.length === 0) return false; // belt-and-braces: never write a preamble-only journey
+	atomicWrite(journeyPath(root), candidate);
+	return true;
 }
 
 /**

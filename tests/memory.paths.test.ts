@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { renderIndexFile, renderMemoryMap } from "../src/memory/index-render.js";
-import { atomicWrite, listTopics, parseFrontMatter, readJourney, resolveWithinMemory } from "../src/memory/paths.js";
+import { atomicWrite, capJourney, listTopics, parseFrontMatter, readJourney, resolveWithinMemory } from "../src/memory/paths.js";
+import { estimateStringTokens } from "../src/tokens.js";
 
 let cwd: string;
 let root: string; // the per-session memory root: <cwd>/.memory/<sessionId>
@@ -110,6 +111,108 @@ describe("readJourney", () => {
 	it("returns undefined when JOURNEY.md is effectively empty", () => {
 		writeTopic("JOURNEY.md", "   \n\n");
 		expect(readJourney(root)).toBeUndefined();
+	});
+});
+
+describe("capJourney", () => {
+	const PREAMBLE = "# Project journey\n\nStarted from an audit of the simulation layer.";
+	const MARKER_RE = /^_Earlier journey condensed: /gm;
+
+	function journeyFile(): string {
+		return join(root, "JOURNEY.md");
+	}
+
+	function segment(date: string, chars: number): string {
+		return `## ${date}\n\n${"x".repeat(chars)}`;
+	}
+
+	function writeJourney(body: string): void {
+		writeTopic("JOURNEY.md", body);
+	}
+
+	it("caps an over-budget journey by dropping the oldest segment", () => {
+		const oldest = segment("2026-11-24", 3000);
+		const middle = segment("2026-11-25", 1500);
+		const newest = segment("2026-11-26", 500);
+		writeJourney(`${PREAMBLE}\n\n${oldest}\n\n${middle}\n\n${newest}\n`);
+		const before = readFileSync(journeyFile(), "utf-8");
+		expect(estimateStringTokens(before.trim())).toBeGreaterThan(1000);
+
+		expect(capJourney(root, 1000)).toBe(true);
+
+		const after = readFileSync(journeyFile(), "utf-8");
+		expect(estimateStringTokens(after.trim())).toBeLessThanOrEqual(1000);
+		// The newest segment is byte-identical and the preamble (with its origin paragraph) survives.
+		expect(after.endsWith(`${newest}\n`)).toBe(true);
+		expect(after.startsWith("# Project journey")).toBe(true);
+		expect(after).toContain("Started from an audit");
+		// Exactly one marker line, and the oldest dated segment is gone.
+		expect(after.match(MARKER_RE)).toHaveLength(1);
+		expect(after).not.toContain("## 2026-11-24");
+		expect(after).toContain("_Earlier journey condensed: 1 segment(s) before ## 2026-11-25");
+	});
+
+	it("is idempotent: a second call is a false no-op with byte-identical output", () => {
+		writeJourney(`${PREAMBLE}\n\n${segment("2026-11-24", 3000)}\n\n${segment("2026-11-25", 2000)}\n`);
+		expect(capJourney(root, 1000)).toBe(true);
+		const once = readFileSync(journeyFile(), "utf-8");
+		expect(capJourney(root, 1000)).toBe(false);
+		expect(readFileSync(journeyFile(), "utf-8")).toBe(once);
+	});
+
+	it("carries the omitted count forward instead of stacking markers", () => {
+		writeJourney(
+			`${PREAMBLE}\n\n${segment("2026-11-23", 2000)}\n\n${segment("2026-11-24", 2000)}\n\n${segment("2026-11-25", 2000)}\n\n${segment("2026-11-26", 200)}\n`,
+		);
+		expect(capJourney(root, 1200)).toBe(true);
+		const first = readFileSync(journeyFile(), "utf-8");
+		expect(first.match(MARKER_RE)).toHaveLength(1);
+		// Growing one more over-budget segment forces a second cap over the first.
+		const grown = `${first.trimEnd()}\n\n${segment("2026-11-27", 4000)}\n`;
+		writeJourney(grown);
+		expect(capJourney(root, 1200)).toBe(true);
+		const second = readFileSync(journeyFile(), "utf-8");
+		expect(second.match(MARKER_RE)).toHaveLength(1);
+		const count = Number(/^_Earlier journey condensed: (\d+) segment\(s\)/m.exec(second)?.[1]);
+		expect(count).toBeGreaterThan(1);
+	});
+
+	it("never drops the only (newest) segment even when it alone is over budget", () => {
+		const only = segment("2026-11-26", 5000);
+		writeJourney(`${PREAMBLE}\n\n${only}\n`);
+		const before = readFileSync(journeyFile(), "utf-8");
+		expect(estimateStringTokens(before.trim())).toBeGreaterThan(1000);
+		expect(capJourney(root, 1000)).toBe(false);
+		expect(readFileSync(journeyFile(), "utf-8")).toBe(before);
+	});
+
+	it("leaves a headingless prose blob untouched", () => {
+		const blob = `# Project journey\n\n${"y".repeat(8000)}\n`;
+		writeJourney(blob);
+		const before = readFileSync(journeyFile(), "utf-8");
+		expect(capJourney(root, 1000)).toBe(false);
+		expect(readFileSync(journeyFile(), "utf-8")).toBe(before);
+	});
+
+	it("does not write when already under budget", () => {
+		writeJourney(`${PREAMBLE}\n\n${segment("2026-11-25", 100)}\n\n${segment("2026-11-26", 100)}\n`);
+		const before = readFileSync(journeyFile(), "utf-8");
+		expect(capJourney(root, 1000)).toBe(false);
+		expect(readFileSync(journeyFile(), "utf-8")).toBe(before);
+		expect(before.match(MARKER_RE)).toBeNull();
+	});
+
+	it("rejects a non-positive or non-integer target", () => {
+		writeJourney(`${PREAMBLE}\n\n${segment("2026-11-24", 3000)}\n\n${segment("2026-11-25", 3000)}\n`);
+		const before = readFileSync(journeyFile(), "utf-8");
+		for (const target of [0, -1000, 1.5, Number.NaN]) {
+			expect(capJourney(root, target)).toBe(false);
+		}
+		expect(readFileSync(journeyFile(), "utf-8")).toBe(before);
+	});
+
+	it("returns false when JOURNEY.md is absent", () => {
+		expect(capJourney(root, 1000)).toBe(false);
 	});
 });
 
