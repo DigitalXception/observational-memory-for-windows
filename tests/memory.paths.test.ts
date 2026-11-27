@@ -43,6 +43,14 @@ describe("parseFrontMatter", () => {
 		expect(body).toBe("Body text here.\n");
 	});
 
+	it("returns the parsed fields and body for CRLF front-matter", () => {
+		const { front, body } = parseFrontMatter(
+			"---\r\nid: auth\r\ntitle: Authentication\r\nsummary: JWT + sessions\r\n---\r\nBody text.\r\n",
+		);
+		expect(front).toEqual({ id: "auth", title: "Authentication", summary: "JWT + sessions" });
+		expect(body).toBe("Body text.\r\n");
+	});
+
 	it("strips surrounding quotes", () => {
 		const { front } = parseFrontMatter('---\nsummary: "quoted, with comma"\n---\nx');
 		expect(front.summary).toBe("quoted, with comma");
@@ -63,7 +71,25 @@ describe("listTopics", () => {
 		writeTopic("auth.md", "---\nid: auth\ntitle: Auth\nsummary: a\n---\nbody");
 		const topics = listTopics(root);
 		expect(topics.map((t) => t.filename)).toEqual(["auth.md", "zebra.md"]);
-		expect(topics[0]).toMatchObject({ id: "auth", title: "Auth", summary: "a", path: join(".memory", "sess-1", "auth.md") });
+		// Always POSIX, on every host: this string is rendered into INDEX.md and compaction blocks.
+		expect(topics[0]).toMatchObject({ id: "auth", title: "Auth", summary: "a", path: ".memory/sess-1/auth.md" });
+	});
+
+	it("excludes reserved filenames case-insensitively", () => {
+		writeTopic("auth.md", "---\nid: auth\ntitle: Auth\nsummary: a\n---\nbody");
+		writeTopic("Index.md", "# Memory index");
+		writeTopic("index.MD", "# Memory index");
+		writeTopic("journey.md", "## 2026-05-01\nStarted the project.");
+		writeTopic("Journey.MD", "## 2026-05-02\nMore.");
+		const topics = listTopics(root);
+		expect(topics.map((t) => t.filename)).toEqual(["auth.md"]);
+	});
+
+	it("never emits a backslash in topic paths on any host", () => {
+		writeTopic("auth.md", "---\nid: auth\ntitle: Auth\n---\nbody");
+		const [topic] = listTopics(root);
+		expect(topic.path).not.toContain("\\");
+		expect(topic.path).toBe(".memory/sess-1/auth.md");
 	});
 
 	it("returns [] when the session memory root does not exist", () => {
@@ -98,12 +124,20 @@ describe("renderIndexFile / renderMemoryMap", () => {
 		const topics = listTopics(root);
 		const index = renderIndexFile(topics);
 		expect(index).toContain("## Auth");
-		// The rendered path is host-separated (`\` on Windows); the expectation stays POSIX.
-		expect(index.replace(/\\/g, "/")).toContain("`.memory/sess-1/auth.md`");
+		expect(index).toContain("`.memory/sess-1/auth.md`");
+		expect(index).not.toContain("\\");
 		expect(index).toContain("JWT and sessions");
-		const map = renderMemoryMap(topics) ?? "";
+		const map = renderMemoryMap(topics);
 		expect(map).toContain("## Memory map");
-		expect(map.replace(/\\/g, "/")).toContain("`.memory/sess-1/auth.md` — JWT and sessions (updated 2026-06-25 14:00)");
+		expect(map).toContain("`.memory/sess-1/auth.md` — JWT and sessions (updated 2026-06-25 14:00)");
+	});
+
+	it("renders a CRLF topic's front-matter instead of `(no summary)`", () => {
+		writeTopic("crlf.md", "---\r\nid: crlf\r\ntitle: Crlf\r\nsummary: carriage returns\r\n---\r\nbody\r\n");
+		const index = renderIndexFile(listTopics(root));
+		expect(index).toContain("## Crlf");
+		expect(index).toContain("carriage returns");
+		expect(index).not.toContain("(no summary)");
 	});
 });
 

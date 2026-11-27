@@ -13,7 +13,7 @@ import { basename, join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Static } from "typebox";
-import { atomicWrite } from "../../src/memory/paths.js";
+import { atomicWrite, indexPath } from "../../src/memory/paths.js";
 
 type ToolText = { content: { type: "text"; text: string }[]; details: unknown };
 
@@ -62,6 +62,13 @@ function scoped(root: string, requested: string): string | undefined {
 	if (rel === "") return abs;
 	if (rel.startsWith("..")) return undefined;
 	return abs;
+}
+
+/** True when two absolute paths name the same file (case-insensitively on Windows). */
+function safeSamePath(a: string, b: string): boolean {
+	const left = resolve(a);
+	const right = resolve(b);
+	return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 const ReadSchema = Type.Object({
@@ -126,7 +133,10 @@ export function registerConsolidatorTools(pi: ExtensionAPI, memoryRoot: string):
 		async execute(_id: string, params: WriteInput): Promise<ToolText> {
 			const abs = scoped(root, params.path);
 			if (!abs) return fail("path escapes .memory/");
-			if (/(^|\/)INDEX\.md$/i.test(params.path)) return fail("INDEX.md is generated automatically; do not write it");
+			// Guard the RESOLVED path, not the raw argument: `.memory\INDEX.md`, `.memory/<sid>/INDEX.md`
+			// and `notes/../INDEX.md` all resolve onto the orchestrator-owned INDEX.md but do not match
+			// a `/`-only regex over the raw string.
+			if (safeSamePath(abs, indexPath(root))) return fail("INDEX.md is generated automatically; do not write it");
 			atomicWrite(abs, params.content);
 			return ok(`Wrote ${params.path} (${params.content.length} bytes).`);
 		},
@@ -140,13 +150,22 @@ export function registerConsolidatorTools(pi: ExtensionAPI, memoryRoot: string):
 		async execute(_id: string, params: EditInput): Promise<ToolText> {
 			const abs = scoped(root, params.path);
 			if (!abs) return fail("path escapes .memory/");
-			if (/(^|\/)INDEX\.md$/i.test(params.path)) return fail("INDEX.md is generated automatically; do not edit it");
+			if (safeSamePath(abs, indexPath(root))) return fail("INDEX.md is generated automatically; do not edit it");
 			if (!existsSync(abs)) return fail(`no such file: ${params.path}`);
 			const current = readFileSync(abs, "utf-8");
-			const occurrences = current.split(params.oldText).length - 1;
+			// Match EOL-insensitively. A topic file re-checked-out with `core.autocrlf=true` is CRLF
+			// while the model's oldText is LF; a raw `split(oldText)` would find 0 occurrences and
+			// report a bogus "oldText not found". Normalize to LF to match, re-expand to the file's
+			// own EOL before writing so the edit does not rewrite every line ending.
+			const eol = current.includes("\r\n") ? "\r\n" : "\n";
+			const toLf = (text: string): string => text.split("\r\n").join("\n");
+			const normalized = toLf(current);
+			const oldText = toLf(params.oldText);
+			const newText = toLf(params.newText);
+			const occurrences = normalized.split(oldText).length - 1;
 			if (occurrences === 0) return fail("oldText not found");
 			if (occurrences > 1) return fail(`oldText is ambiguous (${occurrences} matches); add more context`);
-			atomicWrite(abs, current.replace(params.oldText, params.newText));
+			atomicWrite(abs, normalized.replace(oldText, newText).split("\n").join(eol));
 			return ok(`Edited ${params.path}.`);
 		},
 	});
