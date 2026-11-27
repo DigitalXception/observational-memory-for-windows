@@ -98,11 +98,12 @@ describe("renderIndexFile / renderMemoryMap", () => {
 		const topics = listTopics(root);
 		const index = renderIndexFile(topics);
 		expect(index).toContain("## Auth");
-		expect(index).toContain("`.memory/sess-1/auth.md`");
+		// The rendered path is host-separated (`\` on Windows); the expectation stays POSIX.
+		expect(index.replace(/\\/g, "/")).toContain("`.memory/sess-1/auth.md`");
 		expect(index).toContain("JWT and sessions");
-		const map = renderMemoryMap(topics);
+		const map = renderMemoryMap(topics) ?? "";
 		expect(map).toContain("## Memory map");
-		expect(map).toContain("`.memory/sess-1/auth.md` — JWT and sessions (updated 2026-06-25 14:00)");
+		expect(map.replace(/\\/g, "/")).toContain("`.memory/sess-1/auth.md` — JWT and sessions (updated 2026-06-25 14:00)");
 	});
 });
 

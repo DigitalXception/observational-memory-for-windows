@@ -22,7 +22,8 @@ describe("launch argv + env", () => {
 		expect(argv[argv.indexOf("-e") + 1]).toBe(AGENT_EXTENSION_PATH);
 		expect(argv[argv.indexOf("-n") + 1]).toBe("om-observer-x");
 		expect(argv[argv.indexOf("-p") + 1]).toBe("go");
-		expect(AGENT_EXTENSION_PATH.endsWith("/agent/index.ts")).toBe(true);
+		// Compare separator-agnostically: on Windows this is `...\agent\index.ts`.
+		expect(AGENT_EXTENSION_PATH.replace(/\\/g, "/").endsWith("/agent/index.ts")).toBe(true);
 	});
 
 	it("omits --thinking when no level is configured", () => {
@@ -46,7 +47,8 @@ describe("launch argv + env", () => {
 	});
 
 	it("resolves run paths under the session memory root's .runs", () => {
-		expect(runsDir("/proj/.memory/sess-1")).toBe("/proj/.memory/sess-1/.runs");
+		// Build the expectation with `join` so it uses the host separator.
+		expect(runsDir("/proj/.memory/sess-1")).toBe(join("/proj/.memory/sess-1", ".runs"));
 	});
 });
 
