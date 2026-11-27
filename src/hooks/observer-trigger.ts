@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { assignObservationTimestamps } from "../ids.js";
 import {
@@ -26,6 +27,26 @@ type TriggerCtx = {
 };
 
 let runCounter = 0;
+
+/** Bounded in-place retry budget for one observer chunk (H5b). */
+export const OBSERVER_MAX_ATTEMPTS = 3;
+/** Backoff between observer attempts. Long enough for a provider blip to clear. */
+export const OBSERVER_RETRY_DELAY_MS = 1_000;
+/**
+ * Elapsed-time ceiling for ONE attempt. Retries heal transient failures (a provider blip, a
+ * dropped connection) but NOT hangs: a worker that burns the full
+ * `WORKER_TIMEOUT_MS` (20 min in spawn/launch.ts) is stuck, not unlucky, so retrying it three
+ * times would block compaction for an hour — strictly worse than losing the chunk. Measured by
+ * wall clock only; the "timed out" stderr string is deliberately not parsed.
+ */
+export const OBSERVER_RETRY_MAX_ELAPSED_MS = 60_000;
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		timer.unref?.();
+	});
+}
 
 /**
  * Record a finished worker's cost from pi's built-in metrics (best-effort, even on failure).
@@ -105,7 +126,7 @@ export function evaluateObserverTriggers(pi: ExtensionAPI, runtime: Runtime, ctx
 	runtime.refreshFooterGauges(sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
 }
 
-async function dispatchObserver(
+export async function dispatchObserver(
 	pi: ExtensionAPI,
 	runtime: Runtime,
 	ctx: TriggerCtx,
@@ -156,34 +177,76 @@ async function dispatchObserver(
 			promptFile,
 		});
 		const env = buildWorkerEnv("observer", { memoryRoot: runtime.memoryRoot, runId });
-		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });
-		// Capture cost before the exit-code check so a partial run's spend is still recorded.
-		recordWorkerCost(pi, runtime, ctx, "observer", runId);
-		if (exit.code !== 0) {
-			throw new Error(`observer exited with code ${exit.code}${exit.stderr ? `: ${exit.stderr.trim().slice(0, 200)}` : ""}`);
-		}
 
-		const result = readObserverResult(runResultPath(runtime.memoryRoot, runId));
-		const branch = ctx.sessionManager.getBranch();
-		const used = foldLedger(branch).observationsByTimestamp.keys();
-		const observations = assignObservationTimestamps(result.observations, {
-			used,
-			fallbackAnchor: lastEntry?.timestamp,
-		});
+		// H5b: bounded in-place retry. A single failed chunk used to be lost FOREVER: the
+		// dispatch marker (runtime.dispatchedCoversUpToId) is never rolled back, so once a
+		// sibling chunk committed past this slice's `coversUpToId`, `latestCoverageMarkerId`
+		// moved the watermark over the hole and no restart could heal it. Retrying HERE is
+		// the minimal fix: the slice was captured by the caller, so a retry re-sends the
+		// exact same chunk and can never re-select a different range. The runId is reused
+		// across attempts on purpose — a fresh id would leak the observersInFlight key,
+		// double-fire workerStart and split the recorded cost.
+		const resultPath = runResultPath(runtime.memoryRoot, runId);
+		for (let attempt = 1; ; attempt++) {
+			const attemptStartedAt = Date.now();
+			try {
+				// The observer worker extension flushes the result file INCREMENTALLY (it writes an
+				// empty file at registration, then rewrites it on every record_observations call).
+				// So a worker that recorded observations and then died nonzero leaves a VALID file
+				// behind. Without this unlink, a retry that exits 0 without ever loading the
+				// extension would commit attempt 1's PARTIAL data as full chunk coverage.
+				if (attempt > 1) rmSync(resultPath, { force: true });
 
-		if (observations.length > 0) {
-			pi.appendEntry(OM_OBSERVATIONS_RECORDED, { observations, coversUpToId });
-		}
-		runtime.status.workerDone(runId, observations.length);
-		runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
-		if (ctx.hasUI && ctx.ui) {
-			// Route through the coalescer: if another observer finishes in the same
-			// tick its line joins this one in a single multi-line notify call.
-			runtime.queueToast(
-				`om: observer +${observations.length} (~${slice.tokens.toLocaleString()} tok)`,
-				"info",
-				ctx.ui.notify.bind(ctx.ui),
-			);
+				const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });
+				// Capture cost before the exit-code check so a partial run's spend is still recorded.
+				recordWorkerCost(pi, runtime, ctx, "observer", runId);
+				if (exit.code !== 0) {
+					throw new Error(`observer exited with code ${exit.code}${exit.stderr ? `: ${exit.stderr.trim().slice(0, 200)}` : ""}`);
+				}
+
+				// A clean exit with zero observations is a SUCCESS, not a failure: it appends no
+				// ledger entry (nothing to commit) and must never be retried. Only a throw retries,
+				// so keeping this path throw-free preserves that. Ordering is load-bearing:
+				// nothing may be committed before a successful read.
+				const result = readObserverResult(resultPath);
+				const branch = ctx.sessionManager.getBranch();
+				const used = foldLedger(branch).observationsByTimestamp.keys();
+				const observations = assignObservationTimestamps(result.observations, {
+					used,
+					fallbackAnchor: lastEntry?.timestamp,
+				});
+
+				if (observations.length > 0) {
+					pi.appendEntry(OM_OBSERVATIONS_RECORDED, { observations, coversUpToId });
+				}
+				runtime.status.workerDone(runId, observations.length);
+				runtime.refreshFooterGauges(ctx.sessionManager.getBranch(), ctx.getContextUsage?.()?.tokens ?? null);
+				if (ctx.hasUI && ctx.ui) {
+					// Route through the coalescer: if another observer finishes in the same
+					// tick its line joins this one in a single multi-line notify call.
+					runtime.queueToast(
+						`om: observer +${observations.length} (~${slice.tokens.toLocaleString()} tok)`,
+						"info",
+						ctx.ui.notify.bind(ctx.ui),
+					);
+				}
+				break; // committed (or legitimately empty) — leave the retry loop
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				const lost = `chunk ${coversUpToId} lost after ${attempt} attempt${attempt === 1 ? "" : "s"}`;
+				// A deliberate abort (/om off, session_shutdown) is never retried: the user asked
+				// for this chunk to stop, and respawning would ignore the request.
+				if (controller.signal.aborted) throw new Error(`${message} (${lost}: aborted)`);
+				if (attempt >= OBSERVER_MAX_ATTEMPTS) throw new Error(`${message} (${lost})`);
+				// Hang, not blip: do not multiply a 20-minute worker timeout across the budget.
+				if (Date.now() - attemptStartedAt > OBSERVER_RETRY_MAX_ELAPSED_MS) {
+					throw new Error(`${message} (${lost}: attempt took ${Date.now() - attemptStartedAt}ms, not retried)`);
+				}
+				await delay(OBSERVER_RETRY_DELAY_MS);
+				// Re-check after the backoff: an abort during the sleep must not spawn one more
+				// doomed child (which would also hold the concurrency slot for another timeout).
+				if (controller.signal.aborted) throw new Error(`${message} (${lost}: aborted during backoff)`);
+			}
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
