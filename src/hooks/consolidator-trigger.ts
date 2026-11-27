@@ -30,6 +30,7 @@ import {
 import { nowTimestamp } from "../ledger/serialize.js";
 import { renderIndexFile } from "../memory/index-render.js";
 import { atomicWrite, indexPath, listTopics, readJourney } from "../memory/paths.js";
+import { runPromptPath } from "../spawn/runs.js";
 import type { Runtime } from "../runtime.js";
 import { buildWorkerArgv, buildWorkerEnv, spawnWorker } from "../spawn/launch.js";
 import { recordWorkerCost } from "./observer-trigger.js";
@@ -40,6 +41,18 @@ type TriggerCtx = {
 	sessionManager: { getBranch: () => Entry[]; getEntries: () => Entry[] };
 	getContextUsage?: () => { tokens: number | null } | undefined;
 };
+
+/**
+ * Work budget for one consolidator run, in observation tokens (not characters).
+ *
+ * The prompt no longer rides on argv (it is delivered as an `@file`, see buildWorkerArgv), so this
+ * is NOT an argv limit. It bounds WORK PER RUN for a different reason: the consolidator's success
+ * contract tombstones the ENTIRE batch on clean exit, so a batch too large to finish would still
+ * exit 0 and silently destroy whatever the model did not get to. Observed pools reach 840 obs /
+ * ~60k tokens, far beyond one run's 16,384-token output budget, so cap each batch and let the
+ * remaining backlog drain on later turns via the normal trigger.
+ */
+const MAX_CONSOLIDATOR_BATCH_TOKENS = 25_000;
 
 let runCounter = 0;
 
@@ -89,6 +102,20 @@ export function evaluateConsolidatorTrigger(pi: ExtensionAPI, runtime: Runtime, 
 	const { promote } = selectPromotionOverflow(active, runtime.config.poolTargetTokens);
 	if (promote.length === 0) return;
 
+	// Bound work per run (see MAX_CONSOLIDATOR_BATCH_TOKENS). `promote` is oldest-first, so trim
+	// from the END: the newest observations are exactly what must stay in the live buffer.
+	let batchTokens = 0;
+	let kept = 0;
+	for (const observation of promote) {
+		batchTokens += observation.tokenCount;
+		kept += 1;
+		if (batchTokens > MAX_CONSOLIDATOR_BATCH_TOKENS) break;
+	}
+	// Always keep at least one observation, even if it alone blows the budget.
+	const keep = Math.max(1, kept);
+	if (keep < promote.length) promote.length = keep;
+	if (promote.length === 0) return;
+
 	runtime.consolidatorInFlight = true;
 	if (ctx.hasUI) {
 		ctx.ui?.notify(`om: consolidator started (${promote.length} obs, ~${poolTokens(promote).toLocaleString()} tok)`, "info");
@@ -111,10 +138,15 @@ async function dispatchConsolidator(
 
 	try {
 		const prompt = buildConsolidatorPrompt(runtime.memoryRoot, promote, runtime.config.journeyTargetTokens);
+		// Deliver the prompt as a file: batch + INDEX.md + JOURNEY.md as one argv element aborts
+		// spawn() with ENAMETOOLONG on Windows (measured: 93,093 chars for a 264-obs batch).
+		const promptFile = runPromptPath(runtime.memoryRoot, runId);
+		atomicWrite(promptFile, prompt);
 		const argv = buildWorkerArgv({
 			model: runtime.config.models.consolidator,
 			sessionName: `om-consolidator-${runId}`,
 			kickoffPrompt: prompt,
+			promptFile,
 		});
 		const env = buildWorkerEnv("consolidator", { memoryRoot: runtime.memoryRoot, runId });
 		const exit = await spawnWorker({ argv, cwd: runtime.memoryRoot, env, signal: controller.signal });

@@ -38,6 +38,15 @@ export function runCostPath(root: string, runId: string): string {
 	return join(runsDir(root), `${runId}.cost.json`);
 }
 
+/**
+ * Per-run kickoff-prompt file. The worker prompt is written here and passed to pi as `@<path>`
+ * instead of inline `-p` text, because a consolidator prompt (batch + INDEX.md + JOURNEY.md)
+ * exceeds the Windows single-argv limit and aborts spawn() with ENAMETOOLONG.
+ */
+export function runPromptPath(root: string, runId: string): string {
+	return join(runsDir(root), `${runId}.prompt.md`);
+}
+
 export type WorkerCostResult = {
 	costUsd: number;
 };

@@ -6,7 +6,7 @@
  * spawn a plain headless `pi` with no `--session-dir`, so the run is recorded under the
  * project path in `~/.pi/agent/sessions` and is openable in the session browser.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
@@ -18,6 +18,9 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const AGENT_EXTENSION_PATH = join(REPO_ROOT, "agent", "index.ts");
 
 export function modelArg(model: ConfiguredModel): string {
+	if (model.id.startsWith(`${model.provider}/`)) {
+		return model.id;
+	}
 	return `${model.provider}/${model.id}`;
 }
 
@@ -42,6 +45,18 @@ export function buildWorkerArgv(opts: {
 	sessionName: string;
 	kickoffPrompt: string;
 	agentExtensionPath?: string;
+	/**
+	 * Absolute path to a file holding the kickoff prompt. When set, the prompt is delivered as a
+	 * `@file` argument instead of inline `-p` text, so argv carries only a short path.
+	 *
+	 * This exists because Windows aborts `spawn()` with ENAMETOOLONG once a single argv element
+	 * passes ~32.7k chars. Observer chunks and consolidator batches both blow past that, and the
+	 * consolidator prompt embeds INDEX.md + JOURNEY.md, which GROW as memory succeeds — so inline
+	 * delivery gets worse over time. pi expands `@file` itself (cli/file-processor.js), so the
+	 * argv ceiling no longer applies at all. Verified end-to-end: a 42,357-char prompt throws
+	 * ENAMETOOLONG inline and exits 0 via `@file`.
+	 */
+	promptFile?: string;
 }): string[] {
 	const pi = resolvePiBinary();
 	const args = [
@@ -57,7 +72,9 @@ export function buildWorkerArgv(opts: {
 	if (opts.model.thinking) args.push("--thinking", opts.model.thinking);
 	args.push("-e", opts.agentExtensionPath ?? AGENT_EXTENSION_PATH);
 	args.push("-n", opts.sessionName);
-	args.push("-p", opts.kickoffPrompt);
+	// `-p` is kept in both branches: it is what puts pi into non-interactive print mode. Without it
+	// the worker would go interactive and hang forever (spawnWorker has no timeout).
+	args.push("-p", opts.promptFile ? `@${opts.promptFile}` : opts.kickoffPrompt);
 	return [pi.command, ...args];
 }
 
@@ -79,12 +96,24 @@ export function spawnWorker(opts: {
 	const [command, ...rest] = opts.argv;
 	mkdirSync(opts.cwd, { recursive: true });
 	return new Promise<WorkerExit>((resolvePromise) => {
-		const proc = spawn(command, rest, {
-			cwd: opts.cwd,
-			env: opts.env,
-			stdio: ["ignore", "ignore", "pipe"],
-		});
 		let stderr = "";
+		let proc: ChildProcess;
+		try {
+			proc = spawn(command, rest, {
+				cwd: opts.cwd,
+				env: opts.env,
+				stdio: ["ignore", "ignore", "pipe"],
+			});
+		} catch (error) {
+			// spawn() throws SYNCHRONOUSLY on ENAMETOOLONG/ENOENT-class failures (a huge single
+			// argv element, e.g. an over-long -p prompt). Route it through the same WorkerExit
+			// shape as an async "error" event so callers get a normal exit code, not a rejection.
+			return resolvePromise({
+				code: 1,
+				signal: null,
+				stderr: stderr || `spawn failed: ${error instanceof Error ? error.message : String(error)}`,
+			});
+		}
 		proc.stderr?.on("data", (d: Buffer) => {
 			stderr += d.toString();
 		});

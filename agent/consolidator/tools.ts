@@ -9,7 +9,7 @@
  * that directory, so a wayward model cannot read or clobber the user's project.
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Static } from "typebox";
@@ -25,9 +25,39 @@ function fail(text: string): ToolText {
 	return { content: [{ type: "text" as const, text: `Error: ${text}` }], details: { error: true } };
 }
 
+/**
+ * Normalize a model-supplied path before resolving it against the sandbox root.
+ *
+ * Models routinely prefix paths with `.memory/` (the tool descriptions used to invite exactly
+ * that) or repeat the session-id segment. Resolving those verbatim produced `<root>/.memory/foo.md`,
+ * which is a legal in-sandbox path, so `atomicWrite` happily mkdir'd a NESTED `.memory/.memory/`
+ * directory. `listTopics` only scans the top level, so those writes became invisible: real
+ * consolidation output was silently orphaned and later runs then failed with "no such file".
+ * Stripping the redundant prefix maps them back onto the intended file.
+ */
+function normalizeRequested(root: string, requested: string): string {
+	// INDEX.md on Windows contains `.memory\<sessionId>\topic.md`, so handle both separators.
+	let p = requested.replace(/\\/g, "/");
+	for (;;) {
+		if (p.startsWith("./")) {
+			p = p.slice(2);
+			continue;
+		}
+		if (p.toLowerCase().startsWith(".memory/")) {
+			p = p.slice(".memory/".length);
+			continue;
+		}
+		break;
+	}
+	// Drop a leading session-id segment, which is also the sandbox root's own name.
+	const rootName = basename(resolve(root));
+	if (rootName && p.startsWith(`${rootName}/`)) p = p.slice(rootName.length + 1);
+	return p;
+}
+
 /** Resolve a requested path against the sandbox root, or return undefined if it escapes. */
 function scoped(root: string, requested: string): string | undefined {
-	const abs = resolve(root, requested);
+	const abs = resolve(root, normalizeRequested(root, requested));
 	const rel = relative(root, abs);
 	if (rel === "") return abs;
 	if (rel.startsWith("..")) return undefined;
@@ -35,7 +65,7 @@ function scoped(root: string, requested: string): string | undefined {
 }
 
 const ReadSchema = Type.Object({
-	path: Type.String({ description: "Path inside .memory/, e.g. 'auth.md' or '.memory/auth.md'." }),
+	path: Type.String({ description: "Path relative to the .memory root, e.g. 'auth.md'. Do NOT use a '.memory/' prefix (it is stripped if given)." }),
 });
 const WriteSchema = Type.Object({
 	path: Type.String({ description: "Path inside .memory/ to (over)write, e.g. 'auth.md'." }),
