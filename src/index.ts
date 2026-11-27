@@ -20,6 +20,15 @@ import { registerObserverTrigger } from "./hooks/observer-trigger.js";
 import { OM_ENABLED, type Entry } from "./ledger/index.js";
 import { ensureSessionMemory } from "./memory/session.js";
 import { Runtime } from "./runtime.js";
+import { gcRuns } from "./spawn/runs.js";
+
+/**
+ * Age threshold for reclaiming `<memoryRoot>/.runs/` run artifacts. `spawnWorker` historically had
+ * no timeout, so a run file older than a day belongs to a worker that is dead or hung. Age-based
+ * only — never "keep the last N": a resumed session id can share the dir with a LIVE run whose
+ * result must not be deleted.
+ */
+const RUNS_GC_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function readGateFromLedger(branch: Entry[]): boolean {
 	for (let i = branch.length - 1; i >= 0; i--) {
@@ -47,7 +56,15 @@ export default function observationalMemory(pi: ExtensionAPI): void {
 		runtime.dispatchedCoversUpToId = undefined;
 		const branch = ctx.sessionManager.getBranch() as Entry[];
 		runtime.enabled = readGateFromLedger(branch);
-		if (runtime.enabled) runtime.memoryRoot = ensureSessionMemory(ctx);
+		if (runtime.enabled) {
+			runtime.memoryRoot = ensureSessionMemory(ctx);
+			// Housekeeping must never break session start: a locked run file throws EPERM on Windows.
+			try {
+				gcRuns(runtime.memoryRoot, RUNS_GC_MAX_AGE_MS);
+			} catch {
+				// Best effort.
+			}
+		}
 		attachIfEnabled(ctx);
 		runtime.refreshFooterGauges(branch, ctx.getContextUsage?.()?.tokens ?? null);
 		runtime.refreshCost(ctx.sessionManager.getEntries() as Entry[]);

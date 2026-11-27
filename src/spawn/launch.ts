@@ -73,12 +73,27 @@ export function buildWorkerArgv(opts: {
 	args.push("-e", opts.agentExtensionPath ?? AGENT_EXTENSION_PATH);
 	args.push("-n", opts.sessionName);
 	// `-p` is kept in both branches: it is what puts pi into non-interactive print mode. Without it
-	// the worker would go interactive and hang forever (spawnWorker has no timeout).
+	// the worker would go interactive and idle until spawnWorker's WORKER_TIMEOUT_MS wall clock fires.
 	args.push("-p", opts.promptFile ? `@${opts.promptFile}` : opts.kickoffPrompt);
 	return [pi.command, ...args];
 }
 
 export type WorkerExit = { code: number | null; signal: NodeJS.Signals | null; stderr: string };
+
+/**
+ * Wall-clock cap on one worker run. There was previously NO timeout: a worker that never exited
+ * stayed in `observersInFlight`, pinned a concurrency slot, and `whenObserversIdle` never
+ * resolved — compaction blocked forever and the main session's context grew unbounded.
+ *
+ * Observed real runs: consolidator up to ~8m40s, observers much faster, so 20 min keeps >2x
+ * headroom. A timeout is reported as NON-ZERO on purpose: the consolidator tombstones its whole
+ * batch on a clean exit, so a synthetic code 0 would destroy observations (non-zero preserves the
+ * batch and retries it later). Do not shorten this.
+ */
+export const WORKER_TIMEOUT_MS = 20 * 60 * 1000;
+
+/** Grace period between SIGTERM and the SIGKILL escalation. */
+const KILL_ESCALATION_MS = 3000;
 
 /**
  * Spawn a headless worker; resolve when it exits. Workers run in their master session's
@@ -98,6 +113,36 @@ export function spawnWorker(opts: {
 	return new Promise<WorkerExit>((resolvePromise) => {
 		let stderr = "";
 		let proc: ChildProcess;
+		// `settled` means the promise is resolved (finish ran). `exited` means the child actually
+		// reported an exit ("close"/"error"). They are NOT interchangeable, and conflating them was
+		// the H5a bug: `proc.killed` only means "a signal was SENT", so it is already true right
+		// after SIGTERM (measured: killed=true, exitCode=null) and `if (!proc.killed)` could never
+		// reach the SIGKILL. Escalation therefore keys off `exited`, which stays false for a child
+		// that ignores SIGTERM — including one that timed out, where we still want the SIGKILL.
+		let settled = false;
+		let exited = false;
+		let escalationTimer: ReturnType<typeof setTimeout> | undefined;
+		let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const finish = (exit: WorkerExit) => {
+			if (settled) return;
+			settled = true;
+			if (timeoutTimer) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = undefined;
+			}
+			resolvePromise(exit);
+		};
+
+		const kill = () => {
+			if (settled) return;
+			proc.kill("SIGTERM");
+			escalationTimer = setTimeout(() => {
+				if (!exited) proc.kill("SIGKILL");
+			}, KILL_ESCALATION_MS);
+			escalationTimer.unref?.();
+		};
+
 		try {
 			proc = spawn(command, rest, {
 				cwd: opts.cwd,
@@ -108,25 +153,43 @@ export function spawnWorker(opts: {
 			// spawn() throws SYNCHRONOUSLY on ENAMETOOLONG/ENOENT-class failures (a huge single
 			// argv element, e.g. an over-long -p prompt). Route it through the same WorkerExit
 			// shape as an async "error" event so callers get a normal exit code, not a rejection.
-			return resolvePromise({
+			finish({
 				code: 1,
 				signal: null,
 				stderr: stderr || `spawn failed: ${error instanceof Error ? error.message : String(error)}`,
 			});
+			return;
 		}
 		proc.stderr?.on("data", (d: Buffer) => {
 			stderr += d.toString();
 		});
-		proc.on("error", () => resolvePromise({ code: 1, signal: null, stderr: stderr || "spawn error" }));
-		proc.on("close", (code, signal) => resolvePromise({ code, signal, stderr }));
+		// A failed spawn fires BOTH "error" and "close" (observed code -4058 on Windows); the
+		// settled flag collapses that harmless double-resolve into one.
+		proc.on("error", () => {
+			exited = true;
+			finish({ code: 1, signal: null, stderr: stderr || "spawn error" });
+		});
+		proc.on("close", (code, signal) => {
+			exited = true;
+			if (escalationTimer) {
+				clearTimeout(escalationTimer);
+				escalationTimer = undefined;
+			}
+			finish({ code, signal, stderr });
+		});
+
+		// Unconditional: the only caller shape is a worker that must never outlive its slot.
+		timeoutTimer = setTimeout(() => {
+			kill();
+			finish({
+				code: 1,
+				signal: null,
+				stderr: stderr || `worker timed out after ${WORKER_TIMEOUT_MS}ms`,
+			});
+		}, WORKER_TIMEOUT_MS);
+		timeoutTimer.unref?.();
 
 		if (opts.signal) {
-			const kill = () => {
-				proc.kill("SIGTERM");
-				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
-				}, 3000).unref?.();
-			};
 			if (opts.signal.aborted) kill();
 			else opts.signal.addEventListener("abort", kill, { once: true });
 		}
